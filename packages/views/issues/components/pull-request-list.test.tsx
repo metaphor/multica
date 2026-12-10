@@ -179,7 +179,7 @@ describe("PullRequestList sidebar rows", () => {
     await waitForRender();
     expect(verdict()).toHaveTextContent("5/7");
     expect(verdict()).toHaveAttribute("title", "5/7 · 2 running");
-    expect(verdict().querySelector("svg")).toHaveClass("motion-safe:animate-spin");
+    expect(verdict().querySelector("[data-slot=spinner]")).toHaveClass("animate-spin");
   });
 
   it("stops the running spinner when the snapshot is stale", async () => {
@@ -196,7 +196,7 @@ describe("PullRequestList sidebar rows", () => {
     renderList();
     await waitForRender();
     expect(verdict()).toHaveTextContent("5/7");
-    expect(verdict().querySelector("svg")).not.toHaveClass("motion-safe:animate-spin");
+    expect(verdict().querySelector(".animate-spin")).toBeNull();
   });
 
   it("calls a PR ready only when the merge state is clean", async () => {
