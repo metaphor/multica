@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -19,7 +20,9 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/multica-ai/multica/server/pkg/awakeclock"
 	"github.com/multica-ai/multica/server/pkg/redact"
+	"github.com/multica-ai/multica/server/pkg/taskfailure"
 )
 
 // codexBlockedArgs are flags hardcoded by the daemon that must not be
@@ -46,11 +49,11 @@ const (
 const (
 	codexStderrTailBytes                  = 2048
 	defaultCodexSemanticInactivityTimeout = 10 * time.Minute
-	// defaultCodexFirstTurnNoProgressTimeout caps how long a turn may go
-	// without model progress after the app-server accepts turn/start. Its only
-	// job is to fail fast instead of waiting out
-	// defaultCodexSemanticInactivityTimeout, so it only has to stay well under
-	// that 10 minute backstop.
+	// defaultCodexFirstTurnNoProgressTimeout is how long a turn may go without
+	// model progress after the app-server accepts turn/start before the daemon
+	// checks it for signs of trouble. A turn with such a sign fails here instead
+	// of waiting out defaultCodexSemanticInactivityTimeout; a silent one gets
+	// more windows, see codexFirstTurnMaxWindows.
 	//
 	// 30s turned out to sit inside the normal range rather than above it: two
 	// independent field reports measured the first progress event landing just
@@ -58,7 +61,14 @@ const (
 	// healthy turns the watchdog killed. 60s clears that evidence with margin
 	// while keeping the fast-fail value (MUL-5542).
 	defaultCodexFirstTurnNoProgressTimeout = 60 * time.Second
-	defaultCodexHandshakeTimeout           = 30 * time.Second
+	// codexFirstTurnMaxWindows bounds the whole wait for the first output, in
+	// first-turn windows. A started turn may stay silent that long when nothing
+	// points to a failure: Codex reports nothing while the model works on its
+	// first output, so silence alone does not separate a slow model from a hung
+	// one (GH #13904). Six default windows outlast Codex's own 5 minute stream
+	// idle timeout, so Codex gets to report a dead stream itself.
+	codexFirstTurnMaxWindows     = 6
+	defaultCodexHandshakeTimeout = 30 * time.Second
 	// defaultCodexTurnInterruptTimeout gives app-server a short, bounded window to
 	// finish an interrupted turn and report its final token usage before the
 	// process is torn down. This mirrors the native Codex stop flow without
@@ -194,6 +204,13 @@ const CodexHandshakeTimeoutMarker = "codex app-server handshake timeout"
 // CodexGuardianRateLimitMarker identifies an in-turn approval retry loop that
 // the adapter stopped after repeated reviewer failures.
 const CodexGuardianRateLimitMarker = "codex Guardian approval rate-limit circuit open"
+
+// codexRoutingTimeoutError is how Codex reports that looking up the backend of
+// the signed-in ChatGPT workspace timed out. Codex does the lookup before each
+// model request and spends its own reconnects first, so a turn that ends on it
+// could not reach the provider. A failed remote compaction puts its own label
+// in front of the same sentence.
+const codexRoutingTimeoutError = "workspace routing discovery timed out"
 
 const codexGuardianRateLimitThreshold = 2
 const codexGuardianReviewDedupWindow = 32
@@ -333,6 +350,13 @@ type codexTimeoutDiagnostic struct {
 	TurnID        string
 	Model         string
 	CodexVersion  string
+	// SleepExpired marks a semantic timeout that fired after an announced
+	// Codex sleep ended without its item/completed; Timeout then holds the
+	// awake time waited since the last sleep event.
+	SleepExpired bool
+	// ModelCatalogFailed records that Codex reported a model catalog failure
+	// during this turn, even if the stderr tail no longer shows it.
+	ModelCatalogFailed bool
 }
 
 // codexFirstItemWaitObservation records the interval from turn/started to the
@@ -382,6 +406,8 @@ func (o *codexFirstItemWaitObservation) snapshot() (time.Duration, string, strin
 // and communicating via JSON-RPC 2.0 over stdin/stdout.
 type codexBackend struct {
 	cfg Config
+	// The backend spans retries of one task. The pooled process spans tasks.
+	sentNotices sync.Map // fixed diagnostic text -> struct{}
 }
 
 func buildCodexArgs(opts ExecOptions, logger *slog.Logger) []string {
@@ -794,7 +820,92 @@ func normalizeCodexMcpServerConfig(server map[string]any) map[string]any {
 		}
 	}
 	normalized["experimental_use_rmcp_client"] = true
+	if _, native := server["http_headers"]; !native {
+		translateCodexEnvHeaders(normalized)
+	}
 	return normalized
+}
+
+// codexEnvRefRe matches a header value that is exactly one environment
+// reference without a default.
+var codexEnvRefRe = regexp.MustCompile(`^\$\{([A-Za-z_][A-Za-z0-9_]*)\}$`)
+
+// translateCodexEnvHeaders moves `${NAME}` header references into the keys
+// Codex resolves from its environment. The canonical config is written for
+// Claude Code, which expands `${NAME}` in headers; Codex sends `http_headers`
+// verbatim, so a bearer token written that way reaches the server as the
+// literal placeholder and the MCP handshake fails with 401.
+//
+//   - `Authorization: Bearer ${NAME}` becomes `bearer_token_env_var = "NAME"`.
+//   - A value that is exactly `${NAME}` becomes an `env_http_headers` entry.
+//   - Anything else stays static: text mixed with a reference, and references
+//     with a default (`${NAME:-default}`, `${NAME:-}`), which Codex cannot
+//     express.
+//
+// Keys the server config already sets explicitly win: a reference for the same
+// header, compared case-insensitively as Codex does, is dropped.
+//
+// Call it only for `http_headers` that came from the canonical `headers`.
+// Native `http_headers`, such as those merged in from the user's own Codex
+// config, are literal by definition.
+func translateCodexEnvHeaders(server map[string]any) {
+	headers, ok := server["http_headers"].(map[string]any)
+	if !ok || len(headers) == 0 {
+		return
+	}
+	envHeaders := map[string]any{}
+	taken := map[string]bool{}
+	if raw, exists := server["env_http_headers"]; exists {
+		existing, ok := raw.(map[string]any)
+		if !ok {
+			return
+		}
+		for name, variable := range existing {
+			envHeaders[name] = variable
+			taken[strings.ToLower(name)] = true
+		}
+	}
+	if _, ok := server["bearer_token_env_var"]; ok {
+		taken["authorization"] = true
+	}
+
+	names := make([]string, 0, len(headers))
+	for name := range headers {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+
+	static := make(map[string]any, len(headers))
+	for _, name := range names {
+		value, _ := headers[name].(string)
+		key := strings.ToLower(name)
+		ref, bearer := value, false
+		if key == "authorization" {
+			ref, bearer = strings.CutPrefix(value, "Bearer ")
+		}
+		match := codexEnvRefRe.FindStringSubmatch(ref)
+		switch {
+		case match == nil:
+			static[name] = headers[name]
+			continue
+		case taken[key]:
+			continue
+		case bearer:
+			server["bearer_token_env_var"] = match[1]
+		default:
+			envHeaders[name] = match[1]
+		}
+		taken[key] = true
+	}
+
+	if len(static) == 0 {
+		delete(server, "http_headers")
+	} else {
+		server["http_headers"] = static
+	}
+	if len(envHeaders) > 0 {
+		server["env_http_headers"] = envHeaders
+	}
 }
 
 func isMulticaMcpSelectorKey(k string) bool {
@@ -1020,6 +1131,14 @@ func (b *codexBackend) Execute(ctx context.Context, prompt string, opts ExecOpti
 				holdingPins = false
 			}
 			for msg := range session.Messages {
+				// Diagnostics can precede the turn. Forward them without committing
+				// a session that may still be discarded by the startup retry.
+				if msg.Type == MessageNotice {
+					if _, sent := b.sentNotices.LoadOrStore(msg.Content, struct{}{}); !sent {
+						msgCh <- msg
+					}
+					continue
+				}
 				if holdingPins && msg.Type == MessageStatus && msg.Status == "running" {
 					heldPins = append(heldPins, msg)
 					continue
@@ -1057,7 +1176,7 @@ func (b *codexBackend) Execute(ctx context.Context, prompt string, opts ExecOpti
 				// The stalled attempt already reached turn/started, so the prior
 				// thread may hold the submitted input or an unfinished turn.
 				// Resuming it again could duplicate that input; start a fresh
-				// thread instead and keep ResumeExpected so codexTurnInput
+				// thread instead and keep ResumeExpected so turnText
 				// prepends the caller's continuity notice about the lost
 				// context.
 				if attemptOpts.ResumeSessionID != "" {
@@ -1079,7 +1198,15 @@ func (b *codexBackend) Execute(ctx context.Context, prompt string, opts ExecOpti
 		}
 	}()
 
-	return &Session{Supplement: supplement, SupplementReady: supplementReady, Messages: msgCh, Result: resCh}, nil
+	sleepActivity := func() (time.Duration, time.Duration, bool) {
+		sessionMu.RLock()
+		defer sessionMu.RUnlock()
+		if currentSession == nil {
+			return math.MinInt64, 0, false
+		}
+		return currentSession.SleepActivity()
+	}
+	return &Session{SleepActivity: sleepActivity, Supplement: supplement, SupplementReady: supplementReady, Messages: msgCh, Result: resCh}, nil
 }
 
 func (b *codexBackend) executeOnce(ctx context.Context, prompt string, opts ExecOptions, attempt int) (*Session, error) {
@@ -1171,6 +1298,22 @@ func (b *codexBackend) executeOnce(ctx context.Context, prompt string, opts Exec
 		proc = b.acquireWarmProcess(opts.ResumeSessionID, fingerprint)
 	}
 	warmHit := proc != nil
+	var mcpBinding *SessionMCPBinding
+	if warmHit && opts.PrepareSessionMCP != nil {
+		binding, bindErr := opts.PrepareSessionMCP(true)
+		if bindErr != nil {
+			b.cfg.Logger.Info("codex warm MCP slot unavailable; spawning a fresh process",
+				"thread_id", proc.threadID,
+				"error", bindErr,
+			)
+			proc.endTurn()
+			proc.Close()
+			proc = nil
+			warmHit = false
+		} else {
+			mcpBinding = binding
+		}
+	}
 	var activeLaunches int64
 	if warmHit {
 		activeLaunches = activeCodexLaunches.Load()
@@ -1179,9 +1322,42 @@ func (b *codexBackend) executeOnce(ctx context.Context, prompt string, opts Exec
 		proc.client.attempt = attempt
 		proc.client.activeLaunches = activeLaunches
 	} else {
+		if opts.PrepareSessionMCP != nil {
+			binding, bindErr := opts.PrepareSessionMCP(false)
+			if bindErr != nil {
+				cancel()
+				return nil, bindErr
+			}
+			mcpBinding = binding
+			opts.McpConfig = binding.McpConfig
+			if codexHome != "" {
+				if err := ensureCodexMcpConfig(filepath.Join(codexHome, "config.toml"), opts.McpConfig, b.cfg.Logger); err != nil {
+					if mcpBinding.Unbind != nil {
+						mcpBinding.Unbind()
+					}
+					if mcpBinding.Finish != nil {
+						mcpBinding.Finish(false, "")
+					}
+					cancel()
+					return nil, fmt.Errorf("apply fresh codex mcp_config: %w", err)
+				}
+			}
+			codexArgs = buildCodexArgs(opts, b.cfg.Logger)
+			if pooled {
+				fingerprint = b.warmFingerprint(execPath, runtimeCmd, codexArgs, opts)
+			}
+		}
 		var err error
 		proc, err = b.spawnCodexProcess(runtimeCmd, codexArgs, opts, pooled, fingerprint, handshakeTimeout, threadHandshakeTimeout, attempt)
 		if err != nil {
+			if mcpBinding != nil {
+				if mcpBinding.Unbind != nil {
+					mcpBinding.Unbind()
+				}
+				if mcpBinding.Finish != nil {
+					mcpBinding.Finish(false, "")
+				}
+			}
 			cancel()
 			return nil, err
 		}
@@ -1196,6 +1372,7 @@ func (b *codexBackend) executeOnce(ctx context.Context, prompt string, opts Exec
 
 	msgCh := make(chan Message, 256)
 	resCh := make(chan Result, 1)
+	sleep := newCodexSleep(nil)
 	semanticActivityCh := make(chan codexWatchdogEvent, 256)
 	guardianRateLimitTrip := make(chan struct{}, 1)
 	var guardianRateLimitTripped atomic.Bool
@@ -1228,10 +1405,12 @@ func (b *codexBackend) executeOnce(ctx context.Context, prompt string, opts Exec
 	}
 
 	c.attachTurnHooks(codexTurnHooks{
+		sleep:                    sleep,
 		cfg:                      b.cfg,
 		acceptNotification:       turnNotificationGate.accept,
 		guardianRateLimitCircuit: &codexGuardianRateLimitCircuit{},
 		rateLimits:               newRateLimitTracker(opts.OnRateLimits),
+		mcpLoginNotice:           opts.McpLoginNotice,
 		// A reused thread keeps its cumulative usage total so this turn's
 		// usage is the delta since the previous turn.
 		preserveUsageBaseline: warmHit,
@@ -1252,7 +1431,9 @@ func (b *codexBackend) executeOnce(ctx context.Context, prompt string, opts Exec
 			semanticObserved.Store(true)
 		},
 		onMessage: func(msg Message) {
-			observeMessage(msg)
+			if msg.Type != MessageNotice {
+				observeMessage(msg)
+			}
 			trySend(msgCh, msg)
 		},
 		onToolActivity: func(callID string, started bool) {
@@ -1289,9 +1470,9 @@ func (b *codexBackend) executeOnce(ctx context.Context, prompt string, opts Exec
 			b.cfg.Logger.Debug("codex semantic activity observed", "activity", description)
 			trySendWatchdogEvent(semanticActivityCh, codexWatchdogEvent{activity: description})
 		},
-		onReconnect: func(reason string) {
+		onReconnect: func(reason string, counted bool) {
 			semanticObserved.Store(true)
-			trySendWatchdogEvent(semanticActivityCh, codexWatchdogEvent{reconnect: reason})
+			trySendWatchdogEvent(semanticActivityCh, codexWatchdogEvent{reconnect: reason, counted: counted})
 		},
 		onTurnDone: func(aborted bool) {
 			select {
@@ -1322,7 +1503,14 @@ func (b *codexBackend) executeOnce(ctx context.Context, prompt string, opts Exec
 
 		closeProc := func() bool {
 			proc.endTurn()
-			return proc.Close()
+			if mcpBinding != nil && mcpBinding.Unbind != nil {
+				mcpBinding.Unbind()
+			}
+			reaped := proc.Close()
+			if mcpBinding != nil && mcpBinding.Finish != nil {
+				mcpBinding.Finish(false, "")
+			}
+			return reaped
 		}
 
 		if warmHit {
@@ -1461,6 +1649,11 @@ func (b *codexBackend) executeOnce(ctx context.Context, prompt string, opts Exec
 			}
 		}
 
+		// A warm hit reuses the loaded thread and matching config fingerprint.
+		if b.cfg.CodexInheritUserHooks && !proc.hookCheckReusable {
+			proc.hookCheckReusable = c.checkUserHooks(runCtx, threadID)
+		}
+
 		// 3. Send turn and wait for completion. When a resume was expected but we
 		// ended up on a fresh thread (the live thread/resume RPC was rejected — a
 		// corrupt/incompatible rollout, server-side thread GC, schema drift — or a
@@ -1472,10 +1665,11 @@ func (b *codexBackend) executeOnce(ctx context.Context, prompt string, opts Exec
 		// Whether that notice asks the agent to tell the USER is the caller's
 		// call, not ours: it depends on whether this surface's conversation is
 		// still readable, which this package cannot see (MUL-5722).
+		prompt, opts.SkillInvocation = opts.promptForSession(prompt, resumed)
 		turnPrompt := b.skillTurnPrompt(runCtx, c, prompt, opts)
 		turnParams := map[string]any{
 			"threadId": threadID,
-			"input":    codexTurnInput(turnPrompt, opts.ResumeExpected, resumed, opts.ResumeContinuityNotice),
+			"input":    opts.codexTurnInput(turnPrompt, resumed),
 		}
 		// Per-turn reasoning override. Mirrors the per-thread injection in
 		// startOrResumeThread; keeping both in sync is enforced by the
@@ -1487,11 +1681,17 @@ func (b *codexBackend) executeOnce(ctx context.Context, prompt string, opts Exec
 		waitingForTurn := true
 		var timeoutDiagnostic codexTimeoutDiagnostic
 		var processExitErr error
+		// A reused process still holds stderr from its earlier turns, which must
+		// not be blamed on this one.
+		var turnStderrStart int64
+		if warmHit {
+			turnStderrStart = proc.stderrBuf.TotalBytes()
+		}
 		finishFirstItemWait := func(outcome string) {
 			firstItemWait.finish(
 				time.Now(),
 				outcome,
-				classifyCodexStartupStderr(proc.stderrBuf.Tail(), strings.HasSuffix(outcome, "_timeout")),
+				classifyCodexStartupStderr(proc.stderrBuf.TailSince(turnStderrStart), strings.HasSuffix(outcome, "_timeout")),
 			)
 		}
 		finishTurn := func(aborted bool) {
@@ -1542,7 +1742,7 @@ func (b *codexBackend) executeOnce(ctx context.Context, prompt string, opts Exec
 				default:
 					closeProc() // flush os/exec stderr goroutine before sampling Tail
 					finalStatus = "failed"
-					finalError = withAgentStderr(fmt.Sprintf("codex turn/start failed: %v", err), "codex", sanitizeCodexDiagnostic(proc.stderrBuf.Tail()))
+					finalError = withAgentStderr(fmt.Sprintf("codex turn/start failed: %v", err), "codex", sanitizeCodexDiagnostic(proc.stderrBuf.TailSince(turnStderrStart)))
 					resCh <- Result{Status: finalStatus, Error: finalError, DurationMs: time.Since(startTime).Milliseconds()}
 					return
 				}
@@ -1552,7 +1752,7 @@ func (b *codexBackend) executeOnce(ctx context.Context, prompt string, opts Exec
 		lastSemanticActivity := time.Now()
 		lastSemanticActivityDescription := "turn/start"
 		// lastReconnect is the latest reconnect reason since the last progress.
-		// Reconnects never postpone a watchdog; they only explain its timeout.
+		// Reconnects never reset the semantic timer.
 		lastReconnect := ""
 		semanticTimer := time.NewTimer(semanticInactivityTimeout)
 		defer semanticTimer.Stop()
@@ -1564,6 +1764,14 @@ func (b *codexBackend) executeOnce(ctx context.Context, prompt string, opts Exec
 		var firstTurnNoProgressTimer *time.Timer
 		var firstTurnNoProgressTimerC <-chan time.Time
 		firstTurnProgressObserved := false
+		firstTurnArmedAt := time.Now()
+		firstTurnRearmed := false
+		// Codex repeats its offline notice while it cannot connect and says
+		// nothing once it can, so one notice does not mean it is still offline.
+		var offlineSince time.Time
+		stillOffline := false
+		firstTurnLatest := firstTurnArmedAt.Add(codexFirstTurnMaxWindows * firstTurnNoProgressTimeout)
+		turnStarted := false
 		if waitingForTurn {
 			firstTurnNoProgressTimer = time.NewTimer(firstTurnNoProgressTimeout)
 			firstTurnNoProgressTimerC = firstTurnNoProgressTimer.C
@@ -1592,13 +1800,23 @@ func (b *codexBackend) executeOnce(ctx context.Context, prompt string, opts Exec
 			case event := <-semanticActivityCh:
 				if event.reconnect != "" {
 					lastReconnect = event.reconnect
+					if event.counted {
+						offlineSince = time.Time{}
+					} else if offlineSince.IsZero() {
+						offlineSince = time.Now()
+					} else if firstTurnNoProgressTimerC != nil && opts.FirstTurnNoProgressTimeout <= 0 &&
+						time.Since(offlineSince) >= firstTurnNoProgressTimeout {
+						stillOffline = true
+						resetTimer(firstTurnNoProgressTimer, 0)
+					}
 					break
 				}
 				activity := event.activity
 				lastSemanticActivity = time.Now()
 				lastSemanticActivityDescription = activity
-				resetTimer(semanticTimer, semanticInactivityTimeout)
+				resetTimer(semanticTimer, sleep.semanticBudget(semanticInactivityTimeout))
 				if activity == "status:running" {
+					turnStarted = true
 					firstItemWait.start(time.Now(), c.activeTurnID())
 				} else if isCodexFirstTurnProgressActivity(activity) {
 					lastReconnect = ""
@@ -1613,13 +1831,33 @@ func (b *codexBackend) executeOnce(ctx context.Context, prompt string, opts Exec
 					}
 				}
 			case <-firstTurnNoProgressTimerC:
+				// Silence is not a failure, and neither is a counted retry:
+				// Codex bounds those itself. Only staying offline, a model
+				// catalog failure or a missing turn/started ends the turn now,
+				// and so does an explicit first-turn override.
+				if left := time.Until(firstTurnLatest); opts.FirstTurnNoProgressTimeout <= 0 && left > 0 && turnStarted &&
+					!stillOffline && !proc.stderrBuf.SignalSince(turnStderrStart) {
+					firstTurnRearmed = true
+					firstTurnNoProgressTimer.Reset(min(firstTurnNoProgressTimeout, left))
+					b.cfg.Logger.Info("codex still waiting for the first model output",
+						"pid", proc.cmd.Process.Pid,
+						"thread_id", threadID,
+						"turn_id", c.activeTurnID(),
+						"waited", time.Since(firstTurnArmedAt).Round(time.Millisecond).String(),
+					)
+					break
+				}
 				waitingForTurn = false
 				finishFirstItemWait("no_progress_timeout")
 				finalStatus = "timeout"
 				turnID := c.activeTurnID()
+				waited := firstTurnNoProgressTimeout
+				if firstTurnRearmed {
+					waited = time.Since(firstTurnArmedAt).Round(time.Millisecond)
+				}
 				timeoutDiagnostic = codexTimeoutDiagnostic{
 					Kind:          codexTimeoutFirstTurnNoProgress,
-					Timeout:       firstTurnNoProgressTimeout,
+					Timeout:       waited,
 					LastActivity:  lastSemanticActivityDescription,
 					LastReconnect: lastReconnect,
 					ThreadID:      threadID,
@@ -1631,10 +1869,18 @@ func (b *codexBackend) executeOnce(ctx context.Context, prompt string, opts Exec
 					"thread_id", threadID,
 					"turn_id", turnID,
 					"timeout", firstTurnNoProgressTimeout.String(),
+					"waited", waited.String(),
 					"last_activity", lastSemanticActivityDescription,
 					"last_reconnect", lastReconnect,
 				)
 			case <-semanticTimer.C:
+				// A host suspend fires this timer early in awake time. An
+				// announced sleep with budget left re-arms instead of failing.
+				remaining, waited, sleeping := sleep.expiry(semanticInactivityTimeout)
+				if remaining > 0 {
+					semanticTimer.Reset(remaining)
+					break
+				}
 				waitingForTurn = false
 				finishFirstItemWait("semantic_inactivity_timeout")
 				finalStatus = "timeout"
@@ -1648,11 +1894,16 @@ func (b *codexBackend) executeOnce(ctx context.Context, prompt string, opts Exec
 					TurnID:        turnID,
 					Model:         opts.Model,
 				}
+				if sleeping {
+					timeoutDiagnostic.Timeout = waited
+					timeoutDiagnostic.SleepExpired = true
+				}
 				b.cfg.Logger.Warn(CodexSemanticInactivityMarker,
 					"pid", proc.cmd.Process.Pid,
 					"thread_id", threadID,
 					"turn_id", turnID,
-					"timeout", semanticInactivityTimeout.String(),
+					"timeout", timeoutDiagnostic.Timeout.String(),
+					"sleep_expired", sleeping,
 					"last_activity", lastSemanticActivityDescription,
 					"last_reconnect", lastReconnect,
 					"idle_for", time.Since(lastSemanticActivity).Round(time.Millisecond).String(),
@@ -1693,7 +1944,13 @@ func (b *codexBackend) executeOnce(ctx context.Context, prompt string, opts Exec
 		b.cfg.Logger.Info("codex finished", "pid", proc.cmd.Process.Pid, "warm_hit", warmHit, "status", finalStatus, "duration", duration.Round(time.Millisecond).String())
 
 		proc.endTurn()
+		if mcpBinding != nil && mcpBinding.Unbind != nil {
+			mcpBinding.Unbind()
+		}
+		// After hook detachment, leave unfinished work to Close before returning.
 		parked := proc.pooled &&
+			!c.hasUnfinishedBackgroundWork() &&
+			!c.mcpLoginMissing.Load() &&
 			finalStatus == "completed" &&
 			finalError == "" &&
 			!guardianRateLimitTripped.Load() &&
@@ -1709,7 +1966,16 @@ func (b *codexBackend) executeOnce(ctx context.Context, prompt string, opts Exec
 			// resets it.
 			u = c.turnUsage()
 			proc.threadID = threadID
-			b.cfg.WarmPool.Park("codex", threadID, proc)
+			// The run is over even though its process stays warm: stop
+			// what it left behind, keeping the process's own children.
+			reapRunScopeOrphans(proc.cmd)
+			if mcpBinding != nil && mcpBinding.Finish != nil {
+				mcpBinding.Finish(true, threadID)
+			}
+			parked = b.cfg.WarmPool.Park("codex", threadID, proc)
+			if !parked && mcpBinding != nil && mcpBinding.Finish != nil {
+				mcpBinding.Finish(false, "")
+			}
 		} else {
 			// Close handles the graceful-then-cancel pattern in two bounded
 			// phases: wait for the reader, then wait for cmd.Wait(), force-
@@ -1717,15 +1983,20 @@ func (b *codexBackend) executeOnce(ctx context.Context, prompt string, opts Exec
 			// lets codex flush OTEL telemetry; a stuck process is killed via the
 			// process-group SIGKILL.
 			cleanupConfirmed = proc.Close()
+			if mcpBinding != nil && mcpBinding.Finish != nil {
+				mcpBinding.Finish(false, "")
+			}
 			u = c.turnUsage()
 		}
 
 		if processExitErr != nil {
-			finalError = withAgentStderr(processExitErr.Error(), "codex", sanitizeCodexDiagnostic(proc.stderrBuf.Tail()))
+			finalError = withAgentStderr(processExitErr.Error(), "codex", sanitizeCodexDiagnostic(proc.stderrBuf.TailSince(turnStderrStart)))
 		}
-		stderrTail := sanitizeCodexDiagnostic(proc.stderrBuf.Tail())
+		stderrTail := sanitizeCodexDiagnostic(proc.stderrBuf.TailSince(turnStderrStart))
+		modelCatalogFailed := proc.stderrBuf.SignalSince(turnStderrStart)
 		if timeoutDiagnostic.Kind != codexTimeoutNone {
 			timeoutDiagnostic.CodexVersion = detectCodexVersionForDiagnostics(context.Background(), b.cfg.commandAt(execPath), proc.cmd.Env, b.cfg.Logger)
+			timeoutDiagnostic.ModelCatalogFailed = modelCatalogFailed
 			finalError = buildCodexTimeoutDiagnosticError(timeoutDiagnostic, stderrTail)
 		}
 
@@ -1738,7 +2009,7 @@ func (b *codexBackend) executeOnce(ctx context.Context, prompt string, opts Exec
 		// is gone, and a surviving app-server would race the retry.
 		startupRefreshRetrySafe := timeoutDiagnostic.Kind == codexTimeoutFirstTurnNoProgress &&
 			!firstTurnProgressObserved &&
-			strings.Contains(stderrTail, codexModelCatalogRefreshFailureSignal) &&
+			modelCatalogFailed &&
 			cleanupConfirmed && codexInitializeRetrySupported()
 		if startupRefreshRetrySafe {
 			b.cfg.Logger.Warn("codex startup model catalog refresh failure is retry safe",
@@ -1759,6 +2030,11 @@ func (b *codexBackend) executeOnce(ctx context.Context, prompt string, opts Exec
 			// progress so later turn stderr cannot pollute first-item telemetry.
 			if strings.HasSuffix(outcome, "_timeout") {
 				classification = classifyCodexStartupStderr(stderrTail, true)
+				// Later logs may have pushed the recorded failure out of the tail.
+				if modelCatalogFailed && classification.modelRefreshFailure == 0 {
+					classification.modelRefreshFailure = 1
+					classification.bareTimeout = 0
+				}
 			}
 			fields := []any{
 				"phase", "first_item_wait",
@@ -1799,7 +2075,18 @@ func (b *codexBackend) executeOnce(ctx context.Context, prompt string, opts Exec
 
 		outputMu.Lock()
 		finalOutput := codexDeliverableOutput(output)
+		toolObserved := output.toolObserved
 		outputMu.Unlock()
+
+		// Tag the failure as retryable only when Codex itself ended the turn on
+		// a routing timeout and no tool or subagent started: resuming the
+		// session does not undo a call that already ran. A process exit is
+		// excluded because its error text carries unrelated stderr.
+		if finalStatus == "failed" && processExitErr == nil &&
+			strings.HasSuffix(finalError, codexRoutingTimeoutError) &&
+			!toolObserved && !c.hasUnfinishedBackgroundWork() {
+			finalError = taskfailure.CodexRoutingFailurePrefix + ": " + finalError
+		}
 
 		// Codex sometimes omits usage from JSON-RPC notifications, and can also
 		// omit the configured model when the agent relies on Codex's default.
@@ -1807,6 +2094,13 @@ func (b *codexBackend) executeOnce(ctx context.Context, prompt string, opts Exec
 		// is only a fallback, so it must never replace a JSON-RPC usage sample.
 		taskCodexHome := strings.TrimSpace(b.cfg.Env["CODEX_HOME"])
 		usageMap := codexResultUsageMap(startTime, taskCodexHome, threadID, resumed, opts.Model, u)
+		var quotaRefusedModel string
+		if attempt == 1 && finalStatus == "failed" && len(usageMap) == 0 && finalOutput == "" && c.quotaRefusedBeforeWork.Load() {
+			quotaRefusedModel = opts.Model
+			if quotaRefusedModel == "" {
+				quotaRefusedModel = "unknown"
+			}
+		}
 
 		resCh <- Result{
 			Status:                       finalStatus,
@@ -1815,6 +2109,9 @@ func (b *codexBackend) executeOnce(ctx context.Context, prompt string, opts Exec
 			SessionID:                    threadID,
 			DurationMs:                   duration.Milliseconds(),
 			Usage:                        usageMap,
+			QuotaRefusedModel:            quotaRefusedModel,
+			Parked:                       parked,
+			ContextCompacted:             c.contextCompacted.Load(),
 			codexStartupRefreshRetrySafe: startupRefreshRetrySafe,
 		}
 	}()
@@ -1825,7 +2122,7 @@ func (b *codexBackend) executeOnce(ctx context.Context, prompt string, opts Exec
 	supplementReady := func() bool {
 		return c.getThreadID() != "" && c.activeTurnID() != ""
 	}
-	return &Session{Supplement: supplement, SupplementReady: supplementReady, Messages: msgCh, Result: resCh}, nil
+	return &Session{SleepActivity: sleep.snapshot, Supplement: supplement, SupplementReady: supplementReady, Messages: msgCh, Result: resCh}, nil
 }
 
 func supplementCodexTurn(ctx context.Context, c *codexClient, instruction string) error {
@@ -1862,28 +2159,8 @@ func resolveCodexHandshakeTimeouts(opts ExecOptions) (time.Duration, time.Durati
 	return handshakeTimeout, threadHandshakeTimeout
 }
 
-// The continuity notice this backend prepends is supplied by the caller via
-// ExecOptions.ResumeContinuityNotice rather than written here. It used to be a
-// constant in this file that mirrored the daemon's, which meant two hand-kept
-// copies of the same paragraph and no way for this package to know which
-// surface it was running on — the wording is only correct if you know whether
-// the conversation is still readable (MUL-5722).
-
-// codexTurnInput builds the input content for the first turn/start. When a
-// resume was expected (resumeExpected) but the backend landed on a fresh thread
-// (!resumed), it prepends the caller's continuity notice so the run does not
-// silently continue as new. The notice is folded into the same text block as
-// the prompt to stay within the single-text-block turn input Codex accepts.
-//
-// An empty notice means the caller has already disclosed the loss in the prompt
-// itself, so this must add nothing — that is the whole guard against a turn
-// carrying the same paragraph twice.
-func codexTurnInput(prompt string, resumeExpected, resumed bool, notice string) []map[string]any {
-	text := prompt
-	if resumeExpected && !resumed {
-		text = notice + prompt
-	}
-	return []map[string]any{{"type": "text", "text": text}}
+func (o *ExecOptions) codexTurnInput(prompt string, resumed bool) []map[string]any {
+	return []map[string]any{{"type": "text", "text": o.turnText(prompt, resumed)}}
 }
 
 // codexProjectDocMaxBytes replaces Codex's project_doc_max_bytes (32 KiB by
@@ -1906,7 +2183,7 @@ func codexThreadConfig() map[string]any {
 // transport/process failures fail fast because the app-server can no longer
 // answer a fresh start request. The returned threadID is what subsequent
 // turn/start calls must reference, and resumed indicates whether the prior
-// thread was picked up (only useful for logging).
+// thread was picked up so the caller can select the correct turn input.
 func (c *codexClient) startOrResumeThread(ctx context.Context, opts ExecOptions, logger *slog.Logger) (string, bool, error) {
 	if priorThreadID := opts.ResumeSessionID; priorThreadID != "" {
 		// thread/resume reuses the thread's persisted model and reasoning
@@ -2108,12 +2385,14 @@ func stopTimer(timer *time.Timer) {
 	}
 }
 
-// codexFirstTurnNoProgressTimeout resolves the first-turn watchdog ceiling:
+// codexFirstTurnNoProgressTimeout resolves the first-turn watchdog window:
 // how long a turn may go without model progress after turn/start is accepted
-// before that one watchdog fails it. This is only the first-turn timer's own
-// duration — NOT the effective first-item wait. The semantic-inactivity timer
-// is armed concurrently (both start at the accepted turn/start),
-// so the real wait is min(this, semanticInactivityTimeout, execution timeout).
+// before that one watchdog checks it. The run loop fails the turn then, or
+// grants a silent turn another default window (codexFirstTurnMaxWindows).
+// This is only the first-turn timer's own duration — NOT the effective
+// first-item wait. The semantic-inactivity timer is armed concurrently (both
+// start at the accepted turn/start) and, like the execution timeout, can end
+// the turn first.
 // Raising the override above the semantic timeout therefore does not extend the
 // wait unless the semantic timeout is raised too; LoadConfig warns when it does
 // not. See the run loop's competing-timer select for the interaction.
@@ -2124,10 +2403,10 @@ func stopTimer(timer *time.Timer) {
 // past the default that the semantic-inactivity timeout alone can never raise
 // (GH #3262 / #5959).
 //
-// With no override the behaviour is byte-identical to before: the default
-// ceiling, which the configured semantic-inactivity timeout can only ever
-// shrink, never raise. The `* 4 / 5` cannot overflow here because that branch
-// only runs when 0 < semanticInactivityTimeout <= defaultCodexFirstTurnNoProgressTimeout.
+// With no override this is the default window, which the configured
+// semantic-inactivity timeout can only ever shrink, never raise. The `* 4 / 5`
+// cannot overflow here because that branch only runs when
+// 0 < semanticInactivityTimeout <= defaultCodexFirstTurnNoProgressTimeout.
 func codexFirstTurnNoProgressTimeout(semanticInactivityTimeout, configured time.Duration) time.Duration {
 	if configured > 0 {
 		return configured
@@ -2166,7 +2445,14 @@ func buildCodexTimeoutDiagnosticError(diag codexTimeoutDiagnostic, stderrTail st
 			)
 		}
 	case codexTimeoutSemanticInactivity:
-		if diag.LastReconnect != "" {
+		if diag.SleepExpired {
+			msg = fmt.Sprintf("%s after %s: Codex announced a sleep that ended without an item/completed event (last activity: %s; %s)",
+				CodexSemanticInactivityMarker,
+				diag.Timeout.Round(time.Second),
+				nonEmptyCodexDiagnosticValue(diag.LastActivity),
+				formatCodexDiagnosticFields(diag),
+			)
+		} else if diag.LastReconnect != "" {
 			msg = fmt.Sprintf("%s after %s: Codex kept reconnecting to the model service without agent progress (last reconnect: %s; last activity: %s; %s)",
 				CodexSemanticInactivityMarker,
 				diag.Timeout,
@@ -2185,7 +2471,9 @@ func buildCodexTimeoutDiagnosticError(diag codexTimeoutDiagnostic, stderrTail st
 	default:
 		msg = "codex timed out"
 	}
-	msg = appendCodexKnownStderrHint(msg, stderrTail)
+	if diag.ModelCatalogFailed {
+		msg += codexModelCatalogFailureHint
+	}
 	return withAgentStderr(msg, "codex", stderrTail)
 }
 
@@ -2212,12 +2500,7 @@ func formatCodexDiagnosticModel(model string) string {
 	return model
 }
 
-func appendCodexKnownStderrHint(msg, stderrTail string) string {
-	if strings.Contains(stderrTail, codexModelCatalogRefreshFailureSignal) {
-		return msg + "; diagnosis: Codex could not load its model catalog, which blocks the first turn. This is usually a transient network failure reaching the Codex service. Check network/proxy connectivity and retry the task, or switch to another runtime while the Codex service is unreachable"
-	}
-	return msg
-}
+const codexModelCatalogFailureHint = "; diagnosis: Codex could not load its model catalog, which blocks the first turn. This is usually a transient network failure reaching the Codex service. Check network/proxy connectivity and retry the task, or switch to another runtime while the Codex service is unreachable"
 
 func detectCodexVersionForDiagnostics(ctx context.Context, runtimeCmd Command, env []string, logger *slog.Logger) string {
 	versionCtx, cancel := context.WithTimeout(ctx, codexVersionDiagnosticTimeout)
@@ -2239,12 +2522,106 @@ func detectCodexVersionForDiagnostics(ctx context.Context, runtimeCmd Command, e
 	return version
 }
 
-// codexWatchdogEvent is one observation for the turn watchdogs. Exactly one
-// field is set: activity describes semantic activity, reconnect carries the
-// reason of a retrying error notification.
+// codexSleep belongs to one Execute, even when the process is reused.
+// The reader publishes transitions before signaling semantic activity.
+type codexSleep struct {
+	mu        sync.Mutex
+	changed   time.Duration
+	deadlines map[string]time.Duration
+	// now reads the awake clock; tests inject a clock that freezes while
+	// the simulated host is suspended.
+	now func() time.Duration
+}
+
+// newCodexSleep starts with no sleep transition; now == nil uses awakeclock.
+func newCodexSleep(now func() time.Duration) *codexSleep {
+	return &codexSleep{changed: math.MinInt64, deadlines: make(map[string]time.Duration), now: now}
+}
+
+func (s *codexSleep) awakeNow() time.Duration {
+	if s.now != nil {
+		return s.now()
+	}
+	return awakeclock.Now()
+}
+
+func (s *codexSleep) observe(method, id string, ms float64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, exists := s.deadlines[id]
+	switch method {
+	case "item/started":
+		if exists || ms <= 0 {
+			return
+		}
+		// Clamp in JSON's numeric domain before converting to nanoseconds.
+		ms = min(ms, float64((12 * time.Hour).Milliseconds()))
+		s.changed = s.awakeNow()
+		s.deadlines[id] = s.changed + time.Duration(ms)*time.Millisecond
+	case "item/completed":
+		if exists {
+			delete(s.deadlines, id)
+			s.changed = s.awakeNow()
+		}
+	}
+}
+
+func (s *codexSleep) snapshot() (changed, deadline time.Duration, active bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, end := range s.deadlines {
+		if !active || end > deadline {
+			deadline, active = end, true
+		}
+	}
+	return s.changed, deadline, active
+}
+
+func (s *codexSleep) semanticBudget(normal time.Duration) time.Duration {
+	budget, _ := s.remaining(normal)
+	return budget
+}
+
+// remaining is the awake-time budget left for the semantic watchdog and
+// whether an announced sleep is still open. The watchdog's Go timer keeps
+// running while the host is suspended, so it must re-check this on fire
+// rather than trust the duration it was armed with.
+func (s *codexSleep) remaining(normal time.Duration) (time.Duration, bool) {
+	changed, deadline, active := s.snapshot()
+	if !active {
+		return normal, false
+	}
+	// Anchor both budgets to sleep events so unrelated notifications
+	// cannot renew a missing completion indefinitely.
+	return max(0, max(changed+normal, deadline+min(normal, time.Minute))-s.awakeNow()), true
+}
+
+// expiry decides a fired semantic timer from one snapshot. remaining > 0
+// means re-arm for that long. Otherwise sleeping reports whether an announced
+// sleep was still open, and waited is the awake time since its last event.
+func (s *codexSleep) expiry(normal time.Duration) (remaining, waited time.Duration, sleeping bool) {
+	changed, deadline, active := s.snapshot()
+	if changed == math.MinInt64 {
+		return 0, 0, false
+	}
+	now := s.awakeNow()
+	waited = now - changed
+	if active {
+		return max(0, max(changed+normal, deadline+min(normal, time.Minute))-now), waited, true
+	}
+	// The reader records a completion before its semantic notification
+	// reaches the loop. A timer that fires in between (for example right
+	// after a host suspend) still owes the turn a normal window.
+	return max(0, normal-waited), waited, false
+}
+
+// codexWatchdogEvent is one observation for the turn watchdogs: activity
+// describes semantic activity, reconnect carries the reason of a retrying
+// error notification, and counted marks a reconnect with an N/M attempt count.
 type codexWatchdogEvent struct {
 	activity  string
 	reconnect string
+	counted   bool
 }
 
 func trySendWatchdogEvent(ch chan<- codexWatchdogEvent, event codexWatchdogEvent) {
@@ -2270,6 +2647,8 @@ type codexOutputSelection struct {
 	// startedToolCalls holds the call IDs whose start this turn observed, so
 	// their end can be told apart from an end that arrives without one.
 	startedToolCalls map[string]struct{}
+	// toolObserved is set by any tool call start or end in this turn.
+	toolObserved bool
 }
 
 func (s *codexOutputSelection) observeAgentMessage(text, phase string) {
@@ -2296,6 +2675,7 @@ func (s *codexOutputSelection) observeAgentMessage(text, phase string) {
 // The transcript is untouched: the text already reached the message channel,
 // and the clearing only affects what Result.Output may still adopt.
 func (s *codexOutputSelection) observeToolActivity(callID string, started bool) {
+	s.toolObserved = true
 	if started {
 		if callID != "" {
 			if s.startedToolCalls == nil {
@@ -2408,17 +2788,23 @@ type codexClient struct {
 	// onAgentMessageChunk may deliver that text incrementally, so
 	// Result.Output fallbacks must use this callback rather than the last chunk.
 	onAgentMessage     func(text, phase string)
+	sleep              *codexSleep
 	onSemanticActivity func(description string)
 	// onReconnect receives the reason of each retrying error notification.
 	// A reconnect proves the app-server is alive, not that the model made
 	// progress, so it is reported apart from onSemanticActivity.
-	onReconnect              func(reason string)
+	onReconnect              func(reason string, counted bool)
 	onTurnDone               func(aborted bool)
 	guardianRateLimitCircuit *codexGuardianRateLimitCircuit
 	onGuardianRateLimit      func()
 	// rateLimits merges account/rateLimits/updated notifications; nil when
 	// the caller does not collect rate limits.
 	rateLimits *rateLimitTracker
+	// mcpLoginNotice renders the notice for an MCP server that needs a login.
+	mcpLoginNotice func(server string) string
+	// mcpLoginMissing records that this process started without such a server,
+	// so it is not kept warm for the next turn.
+	mcpLoginMissing atomic.Bool
 	// onFinalAnswer fires only for an agent message the app-server itself
 	// labelled `phase: "final_answer"` — the turn's deliverable, as opposed to
 	// the intermediate agent messages that narrate work between tool calls.
@@ -2457,6 +2843,12 @@ type codexClient struct {
 
 	notificationProtocol string // "unknown", "legacy", "raw"
 	turnCompleted        bool
+	// The stdout reader tracks the current turn and publishes the refusal
+	// only when it receives the terminal notification.
+	turnQuotaRefused       bool
+	turnMayHaveModelWork   bool
+	quotaRefusedBeforeWork atomic.Bool
+	contextCompacted       atomic.Bool
 
 	usageMu sync.Mutex
 	usage   TokenUsage // accumulated from turn events
@@ -2465,6 +2857,15 @@ type codexClient struct {
 	// duplicate delivery idempotent while retaining multi-response turns.
 	usageTotal    codexRawTokenUsage
 	usageTotalSet bool
+
+	// Per-turn background work, reset in attachTurnHooks. openCommands holds
+	// commands (v2 item id or legacy call_id) that started without finishing;
+	// turnUsedSubagents records any subagent spawn or interaction this turn.
+	// A finished child turn does not prove the child's own background commands
+	// have exited, and those run on threads this client filters out, so any
+	// subagent use keeps the process out of the warm pool.
+	openCommands      map[string]bool
+	turnUsedSubagents bool
 
 	turnErrorMu sync.Mutex
 	turnError   string // captured from turn/completed status=failed or terminal error notifications
@@ -2530,7 +2931,7 @@ func (g *codexTurnNotificationGate) accept(method string, params map[string]any)
 		}
 		turnID := extractNestedString(params, "turn", "id")
 		return g.turnID == "" || turnID == "" || turnID == g.turnID
-	case method == "thread/status/changed" || strings.HasPrefix(method, "item/"):
+	case method == "thread/status/changed" || method == "error" || method == "hook/completed" || strings.HasPrefix(method, "item/"):
 		if !g.started {
 			return true
 		}
@@ -3057,10 +3458,25 @@ func (c *codexClient) handleNotification(raw map[string]json.RawMessage) {
 	if c.isNotificationFromOtherThread(params) {
 		return
 	}
+	// MCP servers start with the thread, before the current-turn gate opens.
+	if method == "mcpServer/startupStatus/updated" {
+		c.handleMcpStartupStatus(params)
+	}
 	if c.acceptNotification != nil && !c.acceptNotification(method, params) {
 		if c.onDiscardedNotification != nil {
 			c.onDiscardedNotification(method, params)
+			// SessionStart may finish before turn/start. Keep the normal replay
+			// filter and its retry bookkeeping, forwarding only this diagnostic.
+			if c.cfg.CodexInheritUserHooks && method == "hook/completed" && params["turnId"] == nil &&
+				extractNestedString(params, "run", "eventName") == "sessionStart" {
+				c.reportUserHookFailure(params)
+			}
 		}
+		return
+	}
+
+	if method == "hook/completed" && c.cfg.CodexInheritUserHooks {
+		c.reportUserHookFailure(params)
 		return
 	}
 
@@ -3417,6 +3833,132 @@ func codexMCPToolResultOutput(item map[string]any) string {
 	return strings.Join(segments, "\n")
 }
 
+// codexWebSearchInput normalizes v2 `webSearch` items and legacy
+// `web_search_begin` events into a compact, redacted tool input map so the
+// Chat thinking stream can show live web search queries and opened URLs.
+func codexWebSearchInput(item map[string]any) map[string]any {
+	input := make(map[string]any, 4)
+	query := strings.TrimSpace(codexString(item, "query"))
+	action, _ := item["action"].(map[string]any)
+	actionType := strings.TrimSpace(codexString(action, "type"))
+	actionURL := strings.TrimSpace(codexString(action, "url"))
+	actionQuery := strings.TrimSpace(codexString(action, "query"))
+	actionPattern := strings.TrimSpace(codexString(action, "pattern"))
+	if actionQuery == "" && action != nil {
+		if rawQueries, ok := action["queries"].([]any); ok {
+			for _, q := range rawQueries {
+				if s, ok := q.(string); ok && strings.TrimSpace(s) != "" {
+					actionQuery = strings.TrimSpace(s)
+					break
+				}
+			}
+		}
+	}
+	if actionURL != "" {
+		input["url"] = actionURL
+	}
+	if query != "" {
+		input["query"] = query
+	} else if actionQuery != "" {
+		input["query"] = actionQuery
+	}
+	if actionType != "" && actionType != "other" {
+		input["action"] = actionType
+	}
+	if actionPattern != "" {
+		input["pattern"] = actionPattern
+	}
+	if len(input) == 0 {
+		return nil
+	}
+	return redact.InputMap(input)
+}
+
+// codexWebSearchResultOutput produces a compact, sanitized summary of a
+// completed Codex webSearch item (query, opened URL, and up to 12 public
+// title+URL source entries) without dumping raw page snippets or private fields.
+func codexWebSearchResultOutput(item map[string]any) string {
+	type webSearchResultItem struct {
+		Title string `json:"title,omitempty"`
+		URL   string `json:"url"`
+	}
+	payload := make(map[string]any, 3)
+	if input := codexWebSearchInput(item); input != nil {
+		if q, ok := input["query"].(string); ok && q != "" {
+			payload["query"] = q
+		}
+		if u, ok := input["url"].(string); ok && u != "" {
+			payload["url"] = u
+		}
+	}
+	if rawResults, ok := item["results"].([]any); ok {
+		results := make([]webSearchResultItem, 0, min(len(rawResults), 12))
+		for _, raw := range rawResults {
+			if len(results) >= 12 {
+				break
+			}
+			rec, ok := raw.(map[string]any)
+			if !ok {
+				continue
+			}
+			rawURL := strings.TrimSpace(codexString(rec, "url"))
+			if !strings.HasPrefix(rawURL, "http://") && !strings.HasPrefix(rawURL, "https://") {
+				continue
+			}
+			title := strings.TrimSpace(codexString(rec, "title"))
+			results = append(results, webSearchResultItem{
+				Title: redact.Text(title),
+				URL:   redact.Text(rawURL),
+			})
+		}
+		if len(results) > 0 {
+			payload["results"] = results
+		}
+	}
+	if len(payload) == 0 {
+		return "completed"
+	}
+	encoded, err := json.Marshal(payload)
+	if err != nil {
+		return "completed"
+	}
+	return string(encoded)
+}
+
+// codexReasoningSummary extracts human-readable reasoning summary text when
+// present on a completed Codex reasoning item, returning "" for encrypted
+// reasoning blocks that carry no summary.
+func codexReasoningSummary(item map[string]any) string {
+	var rawList []any
+	if list, ok := item["summary"].([]any); ok {
+		rawList = list
+	} else if list, ok := item["summary_text"].([]any); ok {
+		rawList = list
+	}
+	parts := make([]string, 0, len(rawList))
+	for _, entry := range rawList {
+		switch v := entry.(type) {
+		case string:
+			if trimmed := strings.TrimSpace(v); trimmed != "" {
+				parts = append(parts, trimmed)
+			}
+		case map[string]any:
+			if trimmed := strings.TrimSpace(codexString(v, "text")); trimmed != "" {
+				parts = append(parts, trimmed)
+			}
+		}
+	}
+	return strings.Join(parts, "\n\n")
+}
+
+func codexString(m map[string]any, key string) string {
+	if m == nil {
+		return ""
+	}
+	s, _ := m[key].(string)
+	return s
+}
+
 func codexPatchHeadline(status string, fileCount int) string {
 	switch {
 	case status == "" && fileCount == 0:
@@ -3437,10 +3979,29 @@ func pluralizeFiles(n int) string {
 	return fmt.Sprintf("%d files", n)
 }
 
+// markCommandOpen records a command that has started in this turn. A command
+// that never reports its end (a yielded unified_exec PTY) is still running.
+func (c *codexClient) markCommandOpen(id string) {
+	if c.openCommands == nil {
+		c.openCommands = make(map[string]bool)
+	}
+	c.openCommands[id] = true
+}
+
+// hasUnfinishedBackgroundWork reports whether this turn may have left work
+// running inside the app-server tree. Read only after detachTurnHooks, which
+// stops the reader goroutine from mutating this state.
+func (c *codexClient) hasUnfinishedBackgroundWork() bool {
+	return len(c.openCommands) > 0 || c.turnUsedSubagents
+}
+
 func (c *codexClient) handleEvent(msg map[string]any) {
 	msgType, _ := msg["type"].(string)
 	if msgType == "task_started" {
 		c.legacyTurnID, _ = msg["turn_id"].(string)
+	}
+	if strings.HasPrefix(msgType, "collab_") || msgType == "sub_agent_activity" {
+		c.turnUsedSubagents = true
 	}
 	c.reportLegacyToolActivity(msgType, msg)
 
@@ -3465,6 +4026,7 @@ func (c *codexClient) handleEvent(msg map[string]any) {
 		}
 	case "exec_command_begin":
 		callID, _ := msg["call_id"].(string)
+		c.markCommandOpen(callID)
 		command, _ := msg["command"].(string)
 		if c.onMessage != nil {
 			c.onMessage(Message{
@@ -3476,6 +4038,7 @@ func (c *codexClient) handleEvent(msg map[string]any) {
 		}
 	case "exec_command_end":
 		callID, _ := msg["call_id"].(string)
+		delete(c.openCommands, callID)
 		output, _ := msg["output"].(string)
 		if c.onMessage != nil {
 			c.onMessage(Message{
@@ -3520,6 +4083,35 @@ func (c *codexClient) handleEvent(msg map[string]any) {
 				Output: codexPatchResultOutput(codexNormalizePatchStatus(status), changes, stdout, stderr),
 			})
 		}
+	case "web_search_begin":
+		callID, _ := msg["call_id"].(string)
+		if callID == "" {
+			callID, _ = msg["callId"].(string)
+		}
+		if c.onMessage != nil {
+			c.onMessage(Message{
+				Type:   MessageToolUse,
+				Tool:   "web_search",
+				CallID: callID,
+				Input:  codexWebSearchInput(msg),
+			})
+		}
+	case "web_search_end":
+		callID, _ := msg["call_id"].(string)
+		if callID == "" {
+			callID, _ = msg["callId"].(string)
+		}
+		if c.onMessage != nil {
+			c.onMessage(Message{
+				Type:   MessageToolResult,
+				Tool:   "web_search",
+				CallID: callID,
+				Output: codexWebSearchResultOutput(msg),
+				Status: "completed",
+			})
+		}
+	case "context_compacted":
+		c.contextCompacted.Store(true)
 	case "task_complete":
 		// Extract usage from legacy task_complete if present.
 		c.extractUsageFromMap(msg)
@@ -3552,13 +4144,18 @@ func (c *codexClient) handleRawNotification(method string, params map[string]any
 		// The update_plan tool reports only through this notification, never
 		// as a thread item.
 		turnID, _ := params["turnId"].(string)
-		if active := c.activeTurnID(); c.onToolActivity != nil &&
-			(turnID == "" || active == "" || turnID == active) {
-			c.onToolActivity("", true)
+		if active := c.activeTurnID(); turnID == "" || active == "" || turnID == active {
+			c.turnMayHaveModelWork = true
+			if c.onToolActivity != nil {
+				c.onToolActivity("", true)
+			}
 		}
 
 	case "thread/tokenUsage/updated":
 		c.updateThreadTokenUsage(params)
+	case "thread/compacted":
+		c.turnMayHaveModelWork = true
+		c.contextCompacted.Store(true)
 
 	case "turn/started":
 		if turnID := extractNestedString(params, "turn", "id"); turnID != "" {
@@ -3589,12 +4186,28 @@ func (c *codexClient) handleRawNotification(method string, params map[string]any
 				errMsg = "codex turn failed"
 			}
 			c.setTurnError(errMsg)
+		} else if !aborted && status != "completed" {
+			// The notification closes the turn, but only an explicit completed
+			// status confirms success. Preserve any earlier protocol error.
+			c.setTurnError("codex turn/completed missing a valid terminal status")
 		}
 
 		// Extract usage from turn/completed if present (e.g. params.turn.usage).
 		if turn, ok := params["turn"].(map[string]any); ok {
 			c.extractUsageFromMap(turn)
+			if kind := extractNestedString(turn, "error", "codexErrorInfo"); kind != "" {
+				c.turnQuotaRefused = kind == "usageLimitExceeded"
+			}
+			items, _ := turn["items"].([]any)
+			for _, raw := range items {
+				item, _ := raw.(map[string]any)
+				if item["type"] != "userMessage" {
+					c.turnMayHaveModelWork = true
+					break
+				}
+			}
 		}
+		c.quotaRefusedBeforeWork.Store(status == "failed" && c.turnQuotaRefused && !c.turnMayHaveModelWork)
 
 		// Some cancellation and transport-failure paths do not emit an
 		// item/completed snapshot. Flush the aggregate of every complete delta
@@ -3610,6 +4223,11 @@ func (c *codexClient) handleRawNotification(method string, params map[string]any
 		// transient reconnect attempts; only capture terminal errors so we
 		// don't stomp on a real failure later with a retry placeholder.
 		willRetry, _ := params["willRetry"].(bool)
+		if willRetry {
+			c.turnMayHaveModelWork = true
+		} else {
+			c.turnQuotaRefused = extractNestedString(params, "error", "codexErrorInfo") == "usageLimitExceeded"
+		}
 		errMsg := extractNestedString(params, "error", "message")
 		if errMsg == "" {
 			errMsg = extractNestedString(params, "message")
@@ -3618,7 +4236,7 @@ func (c *codexClient) handleRawNotification(method string, params map[string]any
 			c.cfg.Logger.Warn("codex error notification", "message", errMsg, "will_retry", willRetry)
 			if willRetry {
 				if c.onReconnect != nil {
-					c.onReconnect(codexReconnectReason(errMsg, params))
+					c.onReconnect(codexReconnectReason(errMsg, params), codexReconnectCounted(errMsg))
 				}
 			} else {
 				if c.onSemanticActivity != nil {
@@ -3799,11 +4417,18 @@ func (c *codexClient) handleItemNotification(method string, params map[string]an
 	item, _ := params["item"].(map[string]any)
 	itemType, _ := item["type"].(string)
 	itemID, _ := item["id"].(string)
+	if itemType != "userMessage" {
+		c.turnMayHaveModelWork = true
+	}
 	if method == "item/agentMessage/delta" {
 		// Unlike item/started and item/completed, the real app-server delta
 		// schema is flat: {threadId, turnId, itemId, delta}.
 		itemType = "agentMessage"
 		itemID, _ = params["itemId"].(string)
+	}
+	if itemType == "sleep" && c.sleep != nil {
+		ms, _ := item["durationMs"].(float64)
+		c.sleep.observe(method, itemID, ms)
 	}
 	if isCodexItemProgressActivity(method, itemType) && c.onSemanticActivity != nil {
 		c.onSemanticActivity(describeCodexItemProgressActivity(method, itemType, itemID))
@@ -3829,7 +4454,16 @@ func (c *codexClient) handleItemNotification(method string, params map[string]an
 		delta, _ := params["delta"].(string)
 		c.handleAgentMessageDelta(itemID, delta)
 
+	case itemType == "collabAgentToolCall" || itemType == "subAgentActivity":
+		// v1 collab tools report collabAgentToolCall; multi-agent v2 reports
+		// spawn/message/interrupt/completion as subAgentActivity.
+		c.turnUsedSubagents = true
+
+	case itemType == "contextCompaction":
+		c.contextCompacted.Store(true)
+
 	case method == "item/started" && itemType == "commandExecution":
+		c.markCommandOpen(itemID)
 		command, _ := item["command"].(string)
 		if c.onMessage != nil {
 			c.onMessage(Message{
@@ -3841,6 +4475,7 @@ func (c *codexClient) handleItemNotification(method string, params map[string]an
 		}
 
 	case method == "item/completed" && itemType == "commandExecution":
+		delete(c.openCommands, itemID)
 		output, _ := item["aggregatedOutput"].(string)
 		if c.onMessage != nil {
 			c.onMessage(Message{
@@ -3892,6 +4527,35 @@ func (c *codexClient) handleItemNotification(method string, params map[string]an
 				CallID: itemID,
 				Output: codexMCPToolResultOutput(item),
 				Status: codexNormalizePatchStatus(status),
+			})
+		}
+
+	case method == "item/started" && itemType == "webSearch":
+		if c.onMessage != nil {
+			c.onMessage(Message{
+				Type:   MessageToolUse,
+				Tool:   "web_search",
+				CallID: itemID,
+				Input:  codexWebSearchInput(item),
+			})
+		}
+
+	case method == "item/completed" && itemType == "webSearch":
+		if c.onMessage != nil {
+			c.onMessage(Message{
+				Type:   MessageToolResult,
+				Tool:   "web_search",
+				CallID: itemID,
+				Output: codexWebSearchResultOutput(item),
+				Status: "completed",
+			})
+		}
+
+	case method == "item/completed" && itemType == "reasoning":
+		if summary := codexReasoningSummary(item); summary != "" && c.onMessage != nil {
+			c.onMessage(Message{
+				Type:    MessageThinking,
+				Content: redact.Text(summary),
 			})
 		}
 
@@ -3973,8 +4637,8 @@ func codexRawTokenUsageFromV2(usage map[string]any) codexRawTokenUsage {
 
 // codexToolItemTypes are the v2 thread item types that are tool calls, as
 // opposed to messages, reasoning, plans and review/compaction markers. Several
-// (webSearch, dynamicToolCall, imageGeneration, ...) never reach the
-// transcript, but they still mark the text before them as narration.
+// (dynamicToolCall, imageGeneration, ...) never reach the transcript,
+// but they still mark the text before them as narration.
 var codexToolItemTypes = map[string]struct{}{
 	"commandExecution":    {},
 	"fileChange":          {},
@@ -4009,12 +4673,16 @@ func (c *codexClient) reportLegacyToolActivity(msgType string, msg map[string]an
 // the tool call it gates. request_permissions is a tool of its own, and an
 // approval may be all a denied or pending call ever reports.
 func (c *codexClient) reportServerRequestToolActivity(method string, rawParams json.RawMessage) {
-	if _, ok := codexToolServerRequests[method]; !ok || c.onToolActivity == nil {
+	if _, ok := codexToolServerRequests[method]; !ok {
 		return
 	}
 	var params map[string]any
 	_ = json.Unmarshal(rawParams, &params)
 	if c.isNotificationFromOtherThread(params) {
+		return
+	}
+	c.turnMayHaveModelWork = true
+	if c.onToolActivity == nil {
 		return
 	}
 	callID, _ := params["itemId"].(string)
@@ -4092,6 +4760,15 @@ func codexReconnectReason(message string, params map[string]any) string {
 		reason += "; " + details
 	}
 	return sanitizeCodexDiagnostic(reason)
+}
+
+// codexReconnectCounted matches "Reconnecting... N/M" with 1 <= N <= M.
+func codexReconnectCounted(message string) bool {
+	rest, ok := strings.CutPrefix(message, "Reconnecting... ")
+	n, m, _ := strings.Cut(rest, "/")
+	attempt, errN := strconv.ParseUint(n, 10, 64)
+	limit, errM := strconv.ParseUint(m, 10, 64)
+	return ok && errN == nil && errM == nil && 1 <= attempt && attempt <= limit
 }
 
 func describeCodexItemProgressActivity(method, itemType, itemID string) string {
